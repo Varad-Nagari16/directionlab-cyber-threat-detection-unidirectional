@@ -482,7 +482,7 @@
       <div class="panel-heading">
         <div>
           <h2>Analyze a dataset</h2>
-          <p class="section-copy">Select a supported network-flow CSV to begin inference.</p>
+          <p class="section-copy">Inspect a network-flow CSV first, then run the safest available model route.</p>
         </div>
         <span class="schema-pill">Universal model · adaptive schema</span>
       </div>
@@ -642,15 +642,33 @@
         return;
       }
 
-      const formData = new FormData();
-      formData.append("file", file);
       button.disabled = true;
       button.innerHTML = "Analyzing…";
       results.classList.add("hidden");
-      setStatus("Uploading the dataset and running the model. This may take a few minutes for a large CSV.", "working");
+        setStatus("Inspecting the schema before inference…", "working");
 
       try {
-        const response = await fetch("/predict", { method: "POST", body: formData });
+        const inspectData = new FormData();
+        inspectData.append("file", file);
+        const inspectResponse = await fetch("/inspect", { method: "POST", body: inspectData });
+        const inspected = await inspectResponse.json();
+        if (!inspectResponse.ok) {
+          throw new Error(typeof inspected.detail === "string" ? inspected.detail : "Schema inspection failed.");
+        }
+        const dataset = inspected.dataset || {};
+        const route = dataset.model_route || {};
+        const routeName = route.display_name || "No compatible route";
+        if (!inspected.ready_for_inference) {
+          const schema = dataset.universal_schema || {};
+          throw new Error(
+            `Not safe to evaluate this CSV.\n\nMissing required features: ${(schema.missing_required || []).join(", ") || "unavailable"}\n\n${route.limitation || "Use a compatible network-flow schema."}`
+          );
+        }
+        setStatus(`Schema-compatible network-flow CSV. Using ${routeName}. Running inference…`, "working");
+
+        const analysisForm = new FormData();
+        analysisForm.append("file", file);
+        const response = await fetch("/predict-universal", { method: "POST", body: analysisForm });
         const data = await response.json();
 
         if (!response.ok) {
@@ -684,7 +702,18 @@
         document.getElementById("distribution-label").textContent = `${rate.toFixed(2)}% attack`;
 
         const threshold = summary.threshold == null ? "not applicable" : summary.threshold;
-        document.getElementById("result-file").textContent = `File: ${file.name} · Threshold: ${threshold}`;
+        const detected = data.dataset?.detected_dataset || "schema-compatible flow CSV";
+        const selectedRoute = data.dataset?.model_route?.display_name || "model route unavailable";
+        const schema = summary.schema_report || data.dataset?.universal_schema || {};
+        const mapping = Object.entries(schema.mapping || {})
+          .map(([canonical, source]) => `${canonical}←${source}`)
+          .join(", ");
+        const notes = (schema.unit_notes || []).join("; ");
+        const optional = (schema.missing_optional || []).join(", ") || "none";
+        document.getElementById("result-file").textContent =
+          `File: ${file.name} · ${detected} · Route: ${selectedRoute} · Threshold: ${threshold}\n` +
+          `Automatic mapping: ${mapping || "none"}\n` +
+          `Unit conversions: ${notes || "none"} · Missing optional: ${optional}`;
 
         const download = document.getElementById("download");
         download.href = data.download_url;

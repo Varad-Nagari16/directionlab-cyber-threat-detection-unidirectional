@@ -10,7 +10,10 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 
 from directionlab.dataset_support import inspect_csv
+from directionlab.model_registry import get_model_routes, route_for_dataset
 from directionlab.predict_nfv3 import run_prediction
+from directionlab.universal_predict import run_universal_prediction
+from directionlab.universal_schema import inspect_schema
 
 
 app = FastAPI(
@@ -37,6 +40,13 @@ UGR16_MODEL = (
     PROJECT_ROOT
     / "reports"
     / "ugr16_anomaly"
+    / "model.joblib"
+)
+
+UNIVERSAL_CHECKPOINT = (
+    PROJECT_ROOT
+    / "reports"
+    / "universal_v1"
     / "model.joblib"
 )
 
@@ -91,6 +101,7 @@ def health():
         "status": "ok",
         "checkpoint_exists": DEFAULT_CHECKPOINT.is_file(),
         "frontend_exists": FRONTEND_FILE.is_file(),
+        "model_routes": [route.as_dict() for route in get_model_routes(PROJECT_ROOT)],
     }
 
 
@@ -160,6 +171,48 @@ def inspect_uploaded_dataset(input_path: Path) -> dict:
         )
 
     return inspection
+
+
+def add_route_metadata(dataset_info: dict) -> dict:
+    """Attach the conservative model route selected for a dataset family."""
+    route = route_for_dataset(
+        PROJECT_ROOT,
+        str(dataset_info.get("detected_dataset", "")),
+    )
+    enriched = dict(dataset_info)
+    enriched["model_route"] = route.as_dict() if route else None
+    return enriched
+
+
+@app.post("/inspect")
+async def inspect(file: UploadFile = File(...)):
+    """Inspect a CSV before inference and report the selected model route."""
+    if not file.filename or Path(file.filename).suffix.lower() != ".csv":
+        raise HTTPException(status_code=400, detail="Please upload a .csv file.")
+
+    result_id = uuid4().hex
+    input_path = RESULTS_DIR / f"{result_id}_inspect.csv"
+    try:
+        await save_uploaded_csv(file, input_path)
+        dataset_info = add_route_metadata(inspect_uploaded_dataset(input_path))
+        schema_frame = pd.read_csv(input_path, nrows=1000, low_memory=False)
+        schema_report = inspect_schema(schema_frame)
+        dataset_info["universal_schema"] = schema_report.as_dict()
+        universal_route = next(
+            route for route in get_model_routes(PROJECT_ROOT)
+            if route.key == "universal_shared"
+        )
+        dataset_info["model_route"] = universal_route.as_dict()
+        return {
+            "status": "complete",
+            "dataset": dataset_info,
+            "ready_for_inference": bool(
+                UNIVERSAL_CHECKPOINT.is_file() and schema_report.ready_for_inference
+            ),
+        }
+    finally:
+        await file.close()
+        input_path.unlink(missing_ok=True)
 
 
 def run_ugr16_anomaly_prediction(
@@ -264,17 +317,14 @@ async def predict(file: UploadFile = File(...)):
         # 2. Detect the dataset format
         # ------------------------------------------
 
-        dataset_info = inspect_uploaded_dataset(input_path)
+        dataset_info = add_route_metadata(inspect_uploaded_dataset(input_path))
 
         detected_dataset = dataset_info.get(
             "detected_dataset",
             "Unknown dataset",
         )
 
-        is_compatible = dataset_info.get(
-            "compatible_with_current_nfv3_schema",
-            False,
-        )
+        route = dataset_info.get("model_route") or {}
 
         # ------------------------------------------
         # 3. Route UGR16 to its own anomaly detector
@@ -300,6 +350,7 @@ async def predict(file: UploadFile = File(...)):
                     "detection_basis": detection_basis,
                     "task": "unsupervised anomaly detection",
                     "compatible_with_current_nfv3_schema": False,
+                    "model_route": route,
                 },
                 "summary": summary,
                 "download_url": f"/results/{result_id}",
@@ -309,18 +360,19 @@ async def predict(file: UploadFile = File(...)):
         # 4. Reject unsupported feature schemas
         # ------------------------------------------
 
-        if not is_compatible:
+        if route.get("key") not in {"nfv3_causal", "ugr16_anomaly"}:
             raise HTTPException(
                 status_code=422,
                 detail={
                     "message": (
-                        "This CSV cannot be processed by the current "
-                        "NF-UNSW-NB15-v3 model."
+                        "This dataset family is detected, but no compatible "
+                        "universal shared checkpoint is available yet."
                     ),
                     "detected_dataset": detected_dataset,
                     "detection_basis": dataset_info.get(
                         "detection_basis"
                     ),
+                    "model_route": route,
                     "compatible_with_current_nfv3_schema": False,
                     "nfv3_feature_matches": dataset_info.get(
                         "nfv3_feature_matches"
@@ -333,9 +385,8 @@ async def predict(file: UploadFile = File(...)):
                         [],
                     ),
                     "next_step": (
-                        "Upload a CSV containing the required "
-                        "NF-UNSW-NB15-v3 features, or use a model "
-                        "trained for this dataset."
+                        "Use the NFv3 schema or UGR16 route today, or add a "
+                        "canonical adapter and shared checkpoint for this family."
                     ),
                 },
             )
@@ -376,6 +427,7 @@ async def predict(file: UploadFile = File(...)):
                     "detection_basis"
                 ),
                 "compatible_with_current_nfv3_schema": True,
+                "model_route": route,
                 "nfv3_feature_matches": dataset_info.get(
                     "nfv3_feature_matches"
                 ),
@@ -404,6 +456,74 @@ async def predict(file: UploadFile = File(...)):
             },
         ) from exc
 
+    finally:
+        await file.close()
+        input_path.unlink(missing_ok=True)
+
+
+@app.post("/predict-universal")
+async def predict_universal(file: UploadFile = File(...)):
+    """Run the shared universal baseline on an unlabeled flow CSV."""
+    if not file.filename or Path(file.filename).suffix.lower() != ".csv":
+        raise HTTPException(status_code=400, detail="Please upload a .csv file.")
+
+    result_id = uuid4().hex
+    input_path = RESULTS_DIR / f"{result_id}_universal_input.csv"
+    output_path = RESULTS_DIR / f"{result_id}_predictions.csv"
+    try:
+        await save_uploaded_csv(file, input_path)
+        if not UNIVERSAL_CHECKPOINT.is_file():
+            raise HTTPException(
+                status_code=503,
+                detail="Universal model not found. Train reports/universal_v1/model.joblib first.",
+            )
+
+        dataset_info = add_route_metadata(inspect_uploaded_dataset(input_path))
+        schema_frame = pd.read_csv(input_path, nrows=1000, low_memory=False)
+        schema_report = inspect_schema(schema_frame)
+        dataset_info["universal_schema"] = schema_report.as_dict()
+        if not schema_report.ready_for_inference:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "CSV is not safe to evaluate: required network-flow features are missing.",
+                    "missing_required": list(schema_report.missing_required),
+                    "schema_report": schema_report.as_dict(),
+                    "next_step": "Provide columns for duration, bytes, packets, and transport protocol.",
+                },
+            )
+        universal_route = next(
+            route for route in get_model_routes(PROJECT_ROOT)
+            if route.key == "universal_shared"
+        )
+        dataset_info["model_route"] = universal_route.as_dict()
+        summary = run_universal_prediction(
+            input_path=input_path,
+            checkpoint_path=UNIVERSAL_CHECKPOINT,
+            output_path=output_path,
+        )
+        return {
+            "status": "complete",
+            "result_id": result_id,
+            "dataset": dataset_info,
+            "summary": summary,
+            "download_url": f"/results/{result_id}",
+        }
+    except HTTPException:
+        output_path.unlink(missing_ok=True)
+        raise
+    except ValueError as exc:
+        output_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=422,
+            detail={"message": "CSV is not safe to evaluate.", "reason": str(exc)},
+        ) from exc
+    except Exception as exc:
+        output_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=500,
+            detail={"message": "Universal prediction failed.", "reason": str(exc)},
+        ) from exc
     finally:
         await file.close()
         input_path.unlink(missing_ok=True)

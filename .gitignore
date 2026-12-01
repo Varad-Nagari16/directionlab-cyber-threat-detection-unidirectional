@@ -33,3 +33,27 @@ reports/*/alerts*.jsonl
 data/raw/
 data/processed/
 src/directionlab/*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+
+# Local data and large datasets
+data/
+*.csv
+*.parquet
+*.feather
+
+# Generated reports and prediction exports
+reports/
+*prediction*.csv
+*training-output*.txt
+*-output.txt
+
+# Local archives and temporary files
+*.tar.gz
+*.zip
+*.tmp

@@ -1,0 +1,372 @@
+"""Automatic schema mapping for unseen network-flow CSVs.
+
+The mapper is dataset-name agnostic. It uses the canonical aliases defined
+by train_universal.py, maps only forward/source-direction traffic features,
+records unit conversions, and fails closed when required features are absent.
+
+Required inference features:
+    duration_s
+    bytes
+    packets
+    transport_protocol
+
+Backward-direction fields are never combined with forward-direction fields.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, asdict
+from typing import Iterable, Mapping
+
+import numpy as np
+import pandas as pd
+
+from train_universal import (
+    ALIASES,
+    CANONICAL_FEATURES,
+    is_forbidden,
+    norm,
+)
+
+
+REQUIRED_FEATURES = (
+    "duration_s",
+    "bytes",
+    "packets",
+    "transport_protocol",
+)
+
+OPTIONAL_FEATURES = tuple(
+    feature
+    for feature in CANONICAL_FEATURES
+    if feature not in REQUIRED_FEATURES
+)
+
+# Explicit forward-only aliases. These are used in addition to the aliases
+# imported from train_universal.py.
+FORWARD_ONLY_ALIASES: dict[str, tuple[str, ...]] = {
+    "duration_s": (
+        "duration_s",
+        "flow_duration",
+        "flw_duration",
+        "Flow Duration",
+    ),
+    "bytes": (
+        "bytes",
+        "fwd_pkt_len_total",
+        "Total Length of Fwd Packets",
+        "Src Bytes",
+        "source_bytes",
+    ),
+    "packets": (
+        "packets",
+        "fwd_pkt_total",
+        "Total Fwd Packets",
+        "Src Packets",
+        "source_packets",
+    ),
+    "bytes_per_s": (
+        "bytes_per_s",
+        "flw_bytes_s",
+        "Flow Bytes/s",
+        "Src Bytes/s",
+    ),
+    "packets_per_s": (
+        "packets_per_s",
+        "flw_pkts_s",
+        "Flow Packets/s",
+        "Src Packets/s",
+    ),
+    "src_port": (
+        "src_port",
+        "Src Port",
+        "Source Port",
+    ),
+    "dst_port": (
+        "dst_port",
+        "Dst Port",
+        "Destination Port",
+    ),
+    "transport_protocol": (
+        "transport_protocol",
+        "protocol",
+        "Protocol",
+    ),
+    "iat_mean_s": (
+        "iat_mean_s",
+        "flw_iat_mean",
+        "Flow IAT Mean",
+    ),
+    "iat_std_s": (
+        "iat_std_s",
+        "flw_iat_std",
+        "Flow IAT Std",
+    ),
+}
+
+
+# These columns must never be used to satisfy the forward bytes/packets
+# contract.
+FORBIDDEN_FORWARD_ALIASES = {
+    norm(value)
+    for value in (
+        "bwd_pkt_total",
+        "bwd_pkt_len_total",
+        "Total Backward Packets",
+        "Total Length of Bwd Packets",
+        "Backward Packets",
+        "Backward Bytes",
+        "bwd_bytes",
+        "bwd_packets",
+    )
+}
+
+
+@dataclass(frozen=True)
+class SchemaReport:
+    ready_for_inference: bool
+    mapping: dict[str, str]
+    missing_required: tuple[str, ...]
+    missing_optional: tuple[str, ...]
+    forbidden_columns: tuple[str, ...]
+    unit_notes: tuple[str, ...]
+
+    def as_dict(self) -> dict:
+        return asdict(self)
+
+
+def _column_names(columns: Iterable[str]) -> list[str]:
+    """Return column names as strings without changing their original form."""
+    return [str(column) for column in columns]
+
+
+def _combined_aliases(feature: str) -> tuple[str, ...]:
+    """Return aliases from the trainer plus explicit forward-only aliases."""
+    aliases: list[str] = []
+
+    for source in (
+        ALIASES.get(feature, ()),
+        FORWARD_ONLY_ALIASES.get(feature, ()),
+    ):
+        for alias in source:
+            alias = str(alias)
+            if alias not in aliases:
+                aliases.append(alias)
+
+    return tuple(aliases)
+
+
+def _normalised_columns(columns: Iterable[str]) -> dict[str, str]:
+    """Map normalized column names to their original column names."""
+    result: dict[str, str] = {}
+
+    for column in _column_names(columns):
+        result.setdefault(norm(column), column)
+
+    return result
+
+
+def _find_alias(
+    feature: str,
+    normalized_columns: Mapping[str, str],
+) -> str | None:
+    """Find the first safe source column for a canonical feature."""
+    for alias in _combined_aliases(feature):
+        alias_normalized = norm(alias)
+
+        if alias_normalized in FORBIDDEN_FORWARD_ALIASES:
+            continue
+
+        if alias_normalized in normalized_columns:
+            original = normalized_columns[alias_normalized]
+
+            if is_forbidden(original):
+                continue
+
+            if norm(original) in FORBIDDEN_FORWARD_ALIASES:
+                continue
+
+            return original
+
+    return None
+
+
+def _unit_note_for(feature: str, source_column: str) -> str | None:
+    """Return a human-readable unit-conversion note when needed."""
+    source = norm(source_column)
+
+    # Orion's flow duration and flow-IAT columns are microseconds.
+    if feature == "duration_s" and source in {
+        norm("flw_duration"),
+        norm("Flow Duration"),
+    }:
+        return f"{source_column}: microseconds converted to seconds"
+
+    if feature == "iat_mean_s" and source in {
+        norm("flw_iat_mean"),
+        norm("Flow IAT Mean"),
+    }:
+        return f"{source_column}: microseconds converted to seconds"
+
+    if feature == "iat_std_s" and source in {
+        norm("flw_iat_std"),
+        norm("Flow IAT Std"),
+    }:
+        return f"{source_column}: microseconds converted to seconds"
+
+    # CIC-IDS flow duration and IAT values are also represented in
+    # microseconds in the standard CIC-IDS CSV exports.
+    if feature == "duration_s" and source == norm("Flow Duration"):
+        return f"{source_column}: microseconds converted to seconds"
+
+    if feature == "iat_mean_s" and source == norm("Flow IAT Mean"):
+        return f"{source_column}: microseconds converted to seconds"
+
+    if feature == "iat_std_s" and source == norm("Flow IAT Std"):
+        return f"{source_column}: microseconds converted to seconds"
+
+    return None
+
+
+def inspect_schema(
+    data: pd.DataFrame | Iterable[str],
+) -> SchemaReport:
+    """Inspect a DataFrame or column-name iterable without changing data."""
+    columns = (
+        _column_names(data.columns)
+        if isinstance(data, pd.DataFrame)
+        else _column_names(data)
+    )
+
+    normalized_columns = _normalised_columns(columns)
+
+    mapping: dict[str, str] = {}
+    unit_notes: list[str] = []
+
+    for feature in CANONICAL_FEATURES:
+        source_column = _find_alias(feature, normalized_columns)
+
+        if source_column is not None:
+            mapping[feature] = source_column
+
+            note = _unit_note_for(feature, source_column)
+            if note is not None:
+                unit_notes.append(note)
+
+    missing_required = tuple(
+        feature for feature in REQUIRED_FEATURES
+        if feature not in mapping
+    )
+
+    missing_optional = tuple(
+        feature for feature in OPTIONAL_FEATURES
+        if feature not in mapping
+    )
+
+    forbidden_columns = tuple(
+        column
+        for column in columns
+        if is_forbidden(column)
+        or norm(column) in FORBIDDEN_FORWARD_ALIASES
+    )
+
+    return SchemaReport(
+        ready_for_inference=not missing_required,
+        mapping=mapping,
+        missing_required=missing_required,
+        missing_optional=missing_optional,
+        forbidden_columns=forbidden_columns,
+        unit_notes=tuple(dict.fromkeys(unit_notes)),
+    )
+
+
+def _numeric_series(
+    frame: pd.DataFrame,
+    column: str,
+) -> pd.Series:
+    """Convert a source column to numeric values."""
+    return pd.to_numeric(frame[column], errors="coerce")
+
+
+def map_dataframe(
+    frame: pd.DataFrame,
+    *,
+    reject_missing_required: bool = True,
+) -> tuple[pd.DataFrame, SchemaReport]:
+    """Map an uploaded DataFrame into canonical forward-only features.
+
+    No required feature is filled with zero. If a required feature cannot be
+    mapped, a ValueError is raised when reject_missing_required is True.
+    """
+    report = inspect_schema(frame)
+
+    if reject_missing_required and not report.ready_for_inference:
+        missing = ", ".join(report.missing_required)
+        raise ValueError(
+            "Missing required canonical features: "
+            f"{missing}. The file was rejected; required values were not "
+            "silently filled."
+        )
+
+    output = pd.DataFrame(index=frame.index)
+
+    for feature in CANONICAL_FEATURES:
+        source_column = report.mapping.get(feature)
+
+        if source_column is None:
+            # Optional features are allowed to be absent. They remain NaN so
+            # the caller can apply the model's documented optional-feature
+            # policy. Required features never reach this branch when strict
+            # validation is enabled.
+            output[feature] = np.nan
+            continue
+
+        values = _numeric_series(frame, source_column)
+
+        if feature in {"duration_s", "iat_mean_s", "iat_std_s"}:
+            note = _unit_note_for(feature, source_column)
+            if note is not None:
+                values = values / 1_000_000.0
+
+        output[feature] = values
+
+    # Preserve transport protocol as a categorical/string feature.
+    protocol_source = report.mapping.get("transport_protocol")
+    if protocol_source is not None:
+        output["transport_protocol"] = frame[protocol_source].astype(str)
+
+    # Compute rate features only when their direct source columns are absent.
+    # These are forward-only calculations.
+    if "bytes_per_s" not in report.mapping:
+        duration = output["duration_s"].replace(0, np.nan)
+        output["bytes_per_s"] = output["bytes"] / duration
+
+    if "packets_per_s" not in report.mapping:
+        duration = output["duration_s"].replace(0, np.nan)
+        output["packets_per_s"] = output["packets"] / duration
+
+    return output, report
+
+
+def map_to_canonical(
+    frame: pd.DataFrame,
+    *,
+    reject_missing_required: bool = True,
+) -> tuple[pd.DataFrame, SchemaReport]:
+    """Compatibility alias for callers using map_to_canonical."""
+    return map_dataframe(
+        frame,
+        reject_missing_required=reject_missing_required,
+    )
+
+
+def canonicalize_dataframe(
+    frame: pd.DataFrame,
+    *,
+    reject_missing_required: bool = True,
+) -> tuple[pd.DataFrame, SchemaReport]:
+    """Compatibility alias for callers using canonicalize_dataframe."""
+    return map_dataframe(
+        frame,
+        reject_missing_required=reject_missing_required,
+    )

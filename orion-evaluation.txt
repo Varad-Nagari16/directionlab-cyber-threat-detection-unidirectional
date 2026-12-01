@@ -1,0 +1,43 @@
+LOAD data/orion_sample/day5_random_sample.csv: 25,000 usable rows
+{
+  "model": "reports/universal_v1/model.joblib",
+  "heldout_data_dir": "data/orion_sample",
+  "rows": 25000,
+  "roc_auc": 0.6692078227516465,
+  "f1": 0.8466132217962123,
+  "precision": 0.8405389193927929,
+  "recall": 0.8527759573073682,
+  "confusion_matrix": [
+    [
+      182,
+      3456
+    ],
+    [
+      3145,
+      18217
+    ]
+  ],
+  "classification_report": "              precision    recall  f1-score   support\n\n           0       0.05      0.05      0.05      3638\n           1       0.84      0.85      0.85     21362\n\n    accuracy                           0.74     25000\n   macro avg       0.45      0.45      0.45     25000\nweighted avg       0.73      0.74      0.73     25000\n",
+  "files": [
+    {
+      "file": "data/orion_sample/day5_random_sample.csv",
+      "source": "day5",
+      "rows_input": 25000,
+      "rows_used": 25000,
+      "label_column": "bin_label",
+      "missing_canonical_inputs_filled": [
+        "duration_s",
+        "bytes",
+        "packets"
+      ],
+      "forbidden_columns_ignored": [
+        "timestamp",
+        "src_ip",
+        "dst_ip",
+        "flw_cnx_time_total"
+      ]
+    }
+  ],
+  "warning": "This result is meaningful as held-out evaluation only if the model was trained without this data directory."
+}
+SAVED: reports/universal_v1/orion_metrics.json
